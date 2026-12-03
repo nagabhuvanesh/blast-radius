@@ -1,0 +1,5 @@
+.venv/
+*.relate/
+__pycache__/
+.blast/
+.pytest_cache/
