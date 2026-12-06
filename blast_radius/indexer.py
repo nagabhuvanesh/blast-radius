@@ -1,14 +1,22 @@
 """Index a Python repo into a Relate graph.
 
-Nodes: File, Function, Test.
-Edges: DEFINES (File->Function|Test), CALLS (Function->Function), TESTS (Test->Function).
-Every CALLS and TESTS edge carries confidence='static' (parsed from source).
+Nodes: File, Function, Test, Route, Table, Column, Query.
+Edges: DEFINES (File->Function|Test), CALLS (Function->Function), TESTS (Test->Function),
+       HANDLES (Route->Function), RUNS (Function->Query), READS|WRITES (Query->Table|Column),
+       HAS (Table->Column).
+CALLS and TESTS edges carry confidence='static' (parsed from source).
+
+Routes: decorators like @app.post("/checkout") or @post("/checkout") on a function.
+Queries: SQL string literals and f-strings passed to execute/executemany, plus SQLAlchemy-style
+  session.query(Model.col).order_by(Model.col) calls (turned into the SQL they produce).
+Query keys are stable: '<file>::<qualname>#<n>', where n counts SQL calls inside that function.
 
 Resolution is name-based, so it is approximate:
   - bare call f(): same-file top-level def, else imported name, else unique top-level def repo-wide.
   - self.m() / cls.m(): method of the same class.
   - other x.m(): only if exactly one method named m exists repo-wide.
 Unresolved calls are skipped, so the graph can miss edges. It never invents edges to ambiguous names.
+Only function bodies are scanned for calls and SQL, not decorators.
 """
 
 import ast
@@ -22,10 +30,28 @@ from . import sql as sqlmod
 SKIP_DIRS = {".venv", "venv", ".git", "__pycache__", ".blast", "node_modules"}
 STORE_DIR = ".blast"
 STORE_NAME = "graph.relate"
+BASELINE_NAME = "baseline.relate"
+SCHEMA_FILE = "schema.sql"
+EDGES_FILE = "seed_edges.sql"
+BASELINE_SCHEMA = "baseline_schema.sql"
+BASELINE_EDGES = "baseline_edges.sql"
+ROUTE_METHODS = {"get", "post", "put", "delete", "patch"}
 
 
 def store_path(root):
     return Path(root) / STORE_DIR / STORE_NAME
+
+
+def baseline_path(root):
+    """Graph saved by the map step (blast_radius) before an edit. Used as the 'before' state."""
+    return Path(root) / STORE_DIR / BASELINE_NAME
+
+
+def _remove(path):
+    if path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
 
 
 def _py_files(root):
@@ -46,6 +72,12 @@ def _module_name(rel):
 def _is_test_file(rel):
     name = rel.rsplit("/", 1)[-1]
     return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _body_nodes(fn):
+    """Nodes inside the function body. Decorators are skipped."""
+    for stmt in fn.body:
+        yield from ast.walk(stmt)
 
 
 def _defs(tree):
@@ -72,7 +104,7 @@ def _imports(tree):
 def _call_refs(fn):
     """Call sites inside fn as (kind, name). kind: 'name' | 'self' | 'attr'."""
     refs = set()
-    for node in ast.walk(fn):
+    for node in _body_nodes(fn):
         if not isinstance(node, ast.Call):
             continue
         f = node.func
@@ -84,6 +116,81 @@ def _call_refs(fn):
             else:
                 refs.add(("attr", f.attr))
     return refs
+
+
+def _routes(fn):
+    """'METHOD /path' for each route decorator on fn, e.g. 'POST /checkout'.
+    Supports @get('/x') / @app.post('/x') and Flask's @app.route('/x', methods=[...])
+    (GET when methods is not given)."""
+    out = []
+    for d in fn.decorator_list:
+        if not isinstance(d, ast.Call) or not d.args:
+            continue
+        f = d.func
+        if isinstance(f, ast.Attribute):
+            name = f.attr
+        elif isinstance(f, ast.Name):
+            name = f.id
+        else:
+            continue
+        arg = d.args[0]
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                and arg.value.startswith("/")):
+            continue
+        if name in ROUTE_METHODS:
+            out.append(f"{name.upper()} {arg.value}")
+        elif name == "route":
+            for m in _methods_kw(d) or ["GET"]:
+                out.append(f"{m.upper()} {arg.value}")
+    return out
+
+
+def _methods_kw(call):
+    """Literal strings in methods=[...] of a call, or []."""
+    for kw in call.keywords:
+        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
+            return [e.value for e in kw.value.elts
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    return []
+
+
+def _models(trees):
+    """Class name -> table name, for classes with a '__tablename__ = "..."' assignment."""
+    out = {}
+    for tree in trees.values():
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for stmt in node.body:
+                if (isinstance(stmt, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == "__tablename__" for t in stmt.targets)
+                        and isinstance(stmt.value, ast.Constant)):
+                    out[node.name] = stmt.value.value
+    return out
+
+
+def _orm_sql(fn, models):
+    """SQL for SQLAlchemy-style 'Model.col' use: query(...) picks columns, order_by(...) sorts.
+    Returns None when the function has no such call."""
+    sel, order, table = [], [], None
+    for node in _body_nodes(fn):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("query", "order_by")):
+            continue
+        for arg in node.args:
+            if (isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name)
+                    and arg.value.id in models):
+                table = models[arg.value.id]
+                full = f"{table}.{arg.attr}"
+                bucket = sel if node.func.attr == "query" else order
+                if full not in bucket:
+                    bucket.append(full)
+    if not sel:
+        return None
+    text = f"SELECT {', '.join(sel)} FROM {table}"
+    if order:
+        text += f" ORDER BY {', '.join(order)}"
+    return text
 
 
 class _Repo:
@@ -125,12 +232,12 @@ class _Repo:
 
 
 def build(root):
-    """Rebuild the graph for repo at root. Returns counts dict."""
+    """Rebuild the current graph for repo at root. Returns counts dict.
+    The baseline graph (baseline_path) is not touched."""
     root = Path(root).resolve()
-    store_dir = store_path(root).parent
-    if store_dir.exists():
-        shutil.rmtree(store_dir)
-    store_dir.mkdir(parents=True)
+    store = store_path(root)
+    _remove(store)
+    store.parent.mkdir(parents=True, exist_ok=True)
 
     trees = {}
     skipped = []
@@ -147,7 +254,8 @@ def build(root):
         repo.defs[rel] = {}
         repo.tests[rel] = {}
         for qual, cls, fn in _defs(tree):
-            if _is_test_file(rel) and cls is None and fn.name.startswith("test_"):
+            # pytest tests: top-level test_* functions, and test_* methods of Test* classes
+            if _is_test_file(rel) and fn.name.startswith("test_") and (cls is None or cls.startswith("Test")):
                 repo.tests[rel][qual] = fn
                 continue
             repo.defs[rel][qual] = (cls, fn)
@@ -157,8 +265,10 @@ def build(root):
             else:
                 repo.method_by_name.setdefault(fn.name, []).append(k)
 
-    conn = relate.connect(str(store_path(root)))
-    counts = {"files": 0, "functions": 0, "tests": 0, "calls": 0, "tests_edges": 0,
+    models = _models(trees)
+    conn = relate.connect(str(store))
+    counts = {"files": 0, "functions": 0, "tests": 0, "routes": 0, "calls": 0, "tests_edges": 0,
+              "route_tests": 0,
               "queries": 0, "tables": 0, "columns": 0, "sql_dynamic": 0, "sql_unparsed": 0,
               "sql_unresolved_cols": 0, "skipped": skipped}
     try:
@@ -190,6 +300,9 @@ def build(root):
                 )
                 counts["tests"] += 1
 
+        _index_routes(conn, repo, counts)
+        _index_route_tests(conn, repo, counts)
+
         for rel in trees:
             for qual, (cls, fn) in repo.defs[rel].items():
                 caller = repo.key(rel, qual)
@@ -214,21 +327,68 @@ def build(root):
                     )
                     counts["tests_edges"] += 1
 
-        _index_sql(conn, repo, trees, counts)
+        _index_sql(conn, repo, trees, models, counts)
     finally:
         conn.close()
     return counts
 
 
-def _index_sql(conn, repo, trees, counts):
+def _index_route_tests(conn, repo, counts):
+    """Test-[:TESTS]->handler for tests that call a route through a test client, e.g.
+    client.get('/') or client.post('/login'). Matches method and path exactly."""
+    handlers = {}  # 'METHOD /path' -> [function keys]
+    for rel in repo.defs:
+        for qual, (cls, fn) in repo.defs[rel].items():
+            for rkey in _routes(fn):
+                handlers.setdefault(rkey, []).append(repo.key(rel, qual))
+    for rel in repo.tests:
+        for name, fn in repo.tests[rel].items():
+            tkey = repo.key(rel, name)
+            linked = set()
+            for node in _body_nodes(fn):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ROUTE_METHODS and node.args):
+                    continue
+                arg = node.args[0]
+                if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+                    continue
+                for handler in handlers.get(f"{node.func.attr.upper()} {arg.value}", []):
+                    if handler in linked:
+                        continue
+                    linked.add(handler)
+                    conn.execute(
+                        "MATCH (a:Test {key: $a}), (b:Function {key: $b}) "
+                        "CREATE (a)-[:TESTS {confidence: 'static'}]->(b)",
+                        {"a": tkey, "b": handler},
+                    )
+                    counts["route_tests"] += 1
+
+
+def _index_routes(conn, repo, counts):
+    """Route-[:HANDLES]->Function for every function with a route decorator."""
+    made = set()
+    for rel in repo.defs:
+        for qual, (cls, fn) in repo.defs[rel].items():
+            for rkey in _routes(fn):
+                if rkey not in made:
+                    conn.execute("CREATE (:Route {key: $k, path: $k})", {"k": rkey})
+                    made.add(rkey)
+                    counts["routes"] += 1
+                conn.execute(
+                    "MATCH (r:Route {key: $r}), (f:Function {key: $f}) CREATE (r)-[:HANDLES]->(f)",
+                    {"r": rkey, "f": repo.key(rel, qual)},
+                )
+
+
+def _index_sql(conn, repo, trees, models, counts):
     """Function-[:RUNS]->Query, Query-[:READS|WRITES]->Table|Column, Table-[:HAS]->Column."""
     queries = []  # (func_key, query_key, parsed, sql, rel, line)
     tables, columns = set(), {}
     for rel in trees:
         for qual, (cls, fn) in repo.defs[rel].items():
             fkey = repo.key(rel, qual)
-            n = 0
-            for node in ast.walk(fn):
+            found = []  # (sql text, line)
+            for node in _body_nodes(fn):
                 if not isinstance(node, ast.Call):
                     continue
                 kind = sqlmod.sql_call_kind(node)
@@ -237,14 +397,18 @@ def _index_sql(conn, repo, trees, counts):
                 if kind == "dynamic":
                     counts["sql_dynamic"] += 1
                     continue
-                text = sqlmod.sql_literal(node)
+                found.append((sqlmod.sql_literal(node), node.lineno))
+            orm = _orm_sql(fn, models)
+            if orm:
+                found.append((orm, fn.lineno))
+
+            for n, (text, line) in enumerate(found, 1):
                 parsed = sqlmod.parse(text)
-                if parsed is None:
+                if parsed is None or not (parsed["tables_read"] or parsed["tables_write"]):
                     counts["sql_unparsed"] += 1
                     continue
-                n += 1
-                qkey = f"{rel}::{node.lineno}:{n}"
-                queries.append((fkey, qkey, parsed, text, rel, node.lineno))
+                qkey = f"{fkey}#{n}"
+                queries.append((fkey, qkey, parsed, text, rel, line))
                 tables |= parsed["tables_read"] | parsed["tables_write"]
                 for q, c in parsed["cols_read"] + parsed["cols_write"]:
                     full = sqlmod.resolve_col(parsed, q, c)
@@ -288,5 +452,37 @@ def _index_sql(conn, repo, trees, counts):
                     {"q": qkey, "c": full})
 
 
+def save_baseline(root, reset=False, schema=None, edges=None):
+    """Copy the current graph to the baseline. Call right after build(), before any edit.
+    An existing baseline is kept unless reset=True, so re-mapping after an edit cannot
+    overwrite the 'before' state. Returns True if a baseline was written."""
+    root = Path(root).resolve()
+    dst = baseline_path(root)
+    if dst.exists() and not reset:
+        return False
+    _remove(dst)
+    shutil.copytree(store_path(root), dst)
+    # The pre-edit schema and seed rows are part of the 'before' state too. Copy them now,
+    # so an agent that edits schema.sql later does not change the baseline seed.
+    for given, default, copy_name in ((schema, SCHEMA_FILE, BASELINE_SCHEMA),
+                                      (edges, EDGES_FILE, BASELINE_EDGES)):
+        src = Path(given) if given else Path(root) / default
+        if src.exists():
+            shutil.copy(src, Path(root) / STORE_DIR / copy_name)
+    return True
+
+
+def baseline_schema(root):
+    return Path(root) / STORE_DIR / BASELINE_SCHEMA
+
+
+def baseline_edges(root):
+    return Path(root) / STORE_DIR / BASELINE_EDGES
+
+
 def open_store(root):
     return relate.connect(str(store_path(Path(root).resolve())))
+
+
+def open_baseline(root):
+    return relate.connect(str(baseline_path(Path(root).resolve())))

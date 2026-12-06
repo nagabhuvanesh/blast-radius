@@ -1,86 +1,95 @@
 # Blast Radius
 
-Check what depends on a function before you change it, and check a column migration against seeded SQLite data. Built for the Relate by Neo4j hackathon ("Context, Connected.").
+A safety gate for AI coding agents. Before an agent edits code, Blast Radius shows what depends on it: callers, the routes users hit, which paths have tests, and which tables and columns are touched. After a database migration, it runs the affected queries on seeded SQLite data, before and after the change, and compares the results. The agent gets a verdict and the exact failing queries, fixes them, and reruns until the check passes. Built for the Relate by Neo4j hackathon ("Context, Connected.").
 
-AI coding assistants write code fast but rarely prove a change is safe. Code can compile and pass unit tests while a raw SQL query or a migration quietly breaks. Blast Radius stores the code's call graph, test links, and database access in a [Relate](https://relatedb.ai) graph, then answers two questions:
+AI coding assistants write code fast but cannot see what they will break. Code can compile and pass unit tests while a raw SQL string or an ORM call quietly breaks a checkout. Blast Radius stores the code's call graph, routes, tests and database access in a [Relate](https://relatedb.ai) graph and answers those questions.
 
-1. **Before an edit:** who calls this function, which of those callers have tests, and which tables and columns the code reads or writes.
-2. **Before a migration ships:** rename or drop a column, run every query that touches it on seeded data, and compare results before and after.
+Blast Radius cannot prove a change is correct. It shows which behaviors were checked, which were not, and what changed where the seed data exercises them.
 
-Blast Radius cannot prove a change is correct. It shows which behaviors were checked, which were not, and what changed where tests and seed data exist.
+## The loop
 
-## Demo output
+1. **Map (before the edit).** `blast_radius billing.py:charge_order` prints the callers, the route `POST /checkout` reached through them, the tests covering them, and the tables and columns touched. It also saves a baseline graph that the shadow-run compares against. The baseline is written only if none exists. Mapping again after an edit keeps the pre-edit baseline. `--reset-baseline` overwrites it on purpose.
+2. **Shadow-run (after the edit).** `blast_radius migrate <file.sql>` applies a rename, drop or type change to seeded SQLite data. It runs every query that touches the column, with the baseline SQL before and the current SQL after, and compares rows.
+3. **Verdict.**
+   - 🔴 **Blocked**: a query fails, the migration does not apply, or rollback does not restore the state.
+   - 🟡 **Warning**: a query runs but returns different results (for example, a changed sort order after a type change).
+   - 🟢 **Passed**: results match on all tested paths.
+   Each verdict names the routes affected.
+4. **Self-correction.** `--json` (or the MCP tool `verify_change`) returns the failing queries with file, line and error. The agent fixes them and reruns.
 
-From `python demo.py` (abridged for width; the real output is the same text):
-
-```
-== Before editing: what depends on billing.py:charge? ==
-charge  billing.py:1  [UNTESTED]
-\- checkout  shop.py:4  [tested by test_checkout]
-   \- handle_request  api.py:4  [UNTESTED]
-
-Target itself has no direct tests. Unverified: 1 of 2 dependents have no tests.
-
-Touches: none (no DB access found)
-
-== Migration: rename orders.total (expected: Blocked) ==
-Migration: rename orders.total -> orders.amount
-Affected queries (graph): 2
-  orders.py::2:1  SELECT id, total FROM orders WHERE id = ?
-      before: ok  after: error  no such column: total
-  orders.py::7:1  UPDATE orders SET total = total * ? WHERE id = ?
-      before: ok  after: error  no such column: total
-Row check: ok
-Rollback check: ok
-Untested paths: 1 (orders.py::apply_discount)
-Blocked: 2 queries changed, 1 paths untested
-(exit 1)
-```
-
-## Setup
-
-Tested on Windows 11 with Python 3.12. Other platforms and Python versions are not tested.
+## Quick start
 
 ```
 python -m venv .venv
 .venv\Scripts\activate            # Windows
 source .venv/bin/activate         # macOS / Linux
 pip install -r requirements.txt
+
+python demo.py                    # full loop on a scratch copy of sample_repo
+python -m pytest -q               # project tests (46)
+cd sample_repo && python -m pytest -q    # sample app's own tests (2); run inside sample_repo
 ```
 
-Run everything from the repo root:
-
-```
-python demo.py                    # full demo on sample_repo
-python -m pytest -q               # 20 tests
-```
+`demo.py` runs: grep baseline, map, rename check (🔴 Blocked, exit 1), a scripted agent fix (🟢 Passed, exit 0), a type-change twist (🟡 Warning, exit 2), and a revert (🟢 Passed, exit 0). The agent's edits are scripted, so no AI client is needed. Expected exit codes are checked at the end.
 
 Use it on your own repo:
 
 ```
 python -m blast_radius path/to/file.py:function --root path/to/repo
-python -m blast_radius migrate path/to/migration.sql --root path/to/repo --seed path/to/seed.sql
+python -m blast_radius migrate path/to/migration.sql --root path/to/repo [--schema schema.sql] [--edges seed_edges.sql] [--json]
 ```
 
-Exit code: `0` for a finished check that passed, `1` for Blocked or an error. A `.blast/` folder is created in the repo root on each run. It holds the Relate store and is rebuilt every run.
+The map step saves a copy of the pre-edit `schema.sql` (and `seed_edges.sql`, if present) with the baseline. If the schema is not at `<root>/schema.sql`, pass it to the map step:
 
-## Commands
+```
+python -m blast_radius app/app.py:handler --root repo --schema repo/app/schema.sql
+```
 
-**`blast_radius <file:function>`** prints the caller tree for a function, with test coverage on each node. It then lists the tables and columns the tree reads or writes, and counts SQL the tool skipped or could not fully analyze. A target can also be given as a bare function name if that name is unique.
+`migrate` seeds its database from that saved copy, so editing `schema.sql` later does not change the "before" state. Without a baseline it refuses with `no baseline` (exit 1). Without a saved schema copy it refuses with `no schema copy`. It never falls back to the current code, because that would pass a fixed repo without checking anything.
 
-**`blast_radius migrate <file.sql> --seed <seed.sql>`** accepts one `ALTER TABLE ... RENAME COLUMN` or `ALTER TABLE ... DROP COLUMN` statement. It:
+### Trying it on a real project
 
-1. Finds every query that reads or writes the column, using the Relate graph.
-2. Runs each query on a copy of the seeded SQLite database, before and after applying the migration.
-3. Checks that row values survive the migration.
-4. Runs `BEGIN; migration; ROLLBACK` and checks that schema and data are restored.
-5. Lists affected functions that have no direct test.
+1. Clone the project. Run its own tests first and note the result.
+2. Map before any change: `python -m blast_radius <file.py>:<function> --root <repo> --schema <schema.sql>`.
+3. Write the migration as a `.sql` file and run `python -m blast_radius migrate <file.sql> --root <repo>`.
+4. Fix the code, then check again. A 🟢 Passed means no tracked query or test string still uses the old name.
+5. Run the project's own tests again. The check does not replace them.
 
-Verdicts: `Passed: ...` (exit 0) or `Blocked: ...` (exit 1).
+Tested on `flaskr` (Flask tutorial app): rename `entries.title` → `heading`. Unfixed: 🔴 Blocked, breaks `GET /` and `POST /add`. Fixed code plus test: 🟢 Passed, and the project's suite passes (8 tests). Without the test fix, the tool gives 🟡 Warning, naming `tests/test_flaskr.py:58`.
+
+## MCP server (for AI agents)
+
+`.mcp.json` registers the server for Claude Code. It exposes two tools:
+
+- `blast_radius(target, root, reset_baseline, schema, edges)`: the map step. Saves the baseline (and the schema copy) only if none exists.
+- `verify_change(migration_file, root)`: the shadow-run. Returns JSON.
+
+`.mcp.json` uses the Windows venv path `.venv/Scripts/python.exe`. On macOS or Linux, change it to `.venv/bin/python`.
+
+Run it by hand: `python -m blast_radius.mcp_server` (stdio). Tool registration was checked over stdio (`initialize` and `tools/list`). Driving a live agent through it was not tested.
+
+## What is parsed
+
+- **Routes:** functions with a decorator like `@post("/checkout")` or `@app.get("/invoices")`. Key: `POST /checkout`.
+- **Calls and tests:** static, by name (see Limits).
+- **SQL:** string literals and f-strings passed to `execute` / `executemany`. An f-string hole becomes `?`.
+- **SQLAlchemy:** `session.query(Model.col).order_by(Model.col)` where `Model` has `__tablename__`. The tool builds the SQL it produces.
+
+## Migrations
+
+One or more statements separated by `;`:
+
+```
+ALTER TABLE orders RENAME COLUMN total TO amount;
+ALTER TABLE orders DROP COLUMN total;
+ALTER TABLE orders ALTER COLUMN amount TYPE TEXT;
+```
+
+SQLite cannot change a column type in place, so the table is rebuilt (create new table, copy rows, drop old). Statements apply in order inside one transaction.
 
 ## How Relate is used
 
-Everything the tool reports comes from a Relate graph rebuilt from source on each run. The Python client (`relate-db`) runs embedded, with no server. The store is on disk under `.blast/`.
+Everything the tool reports comes from Relate graphs. The Python client (`relate-db`) runs embedded, with no server. The current graph is rebuilt from source on each run. The baseline is a copy of the graph saved by the map step. Both are under `.blast/`.
 
 Graph model:
 
@@ -89,60 +98,66 @@ Graph model:
 | `File` | relative path | every `.py` file |
 | `Function` | `file::qualname` | top-level functions and class methods |
 | `Test` | `file::test_name` | top-level `test_*` functions in test files |
-| `Query` | `file::line:n` | literal SQL passed to `execute` / `executemany` |
-| `Table` | table name | from SQL |
-| `Column` | `table.column` | from SQL, when the owning table is determinable |
-| `Migration` | `table.column:kind` | the migration being checked |
+| `Route` | `POST /checkout` | route decorators |
+| `Query` | `file::qualname#n` | SQL calls (stable across line shifts) |
+| `Table` | table name | from SQL and models |
+| `Column` | `table.column` | from SQL and models, with a `table` property |
 
 | Edge | From to | Meaning |
 |---|---|---|
 | `DEFINES` | File to Function or Test | file defines symbol |
 | `CALLS` | Function to Function | static call site, `confidence: 'static'` |
 | `TESTS` | Test to Function | test body calls the function, `confidence: 'static'` |
+| `HANDLES` | Route to Function | route handler |
 | `RUNS` | Function to Query | function executes this SQL |
 | `READS`, `WRITES` | Query to Table or Column | SQL reads or writes it |
 | `HAS` | Table to Column | column belongs to table |
-| `MIGRATES` | Migration to Column | migration changes column |
 
-Queries that drive the output, from `blast_radius/query.py` and `blast_radius/migrate.py`:
+The key query, from the spec, is a Cypher traversal from a column to every route it can break (`EXISTS { }` form for the test flag):
 
 ```cypher
-MATCH (c:Function)-[:CALLS]->(f:Function {key: $k}) RETURN c.key AS key ORDER BY key
-MATCH (t:Test)-[:TESTS]->(f:Function {key: $k}) RETURN t.name AS name ORDER BY name
-MATCH (f:Function {key: $k})-[:RUNS]->(q:Query)-[:READS]->(t) RETURN t.key AS key
-MATCH (f:Function)-[:RUNS]->(q:Query)-[:WRITES]->(c:Column {key: $c})
-  RETURN f.key AS fkey, q.key AS qkey, q.sql AS sql
-MATCH (m:Migration)-[:MIGRATES]->(c:Column) RETURN m.kind AS kind, c.key AS key
+MATCH path = (c:Column {name:'total', table:'orders'})<-[:READS|WRITES]-(q:Query)
+             <-[:RUNS]-(f:Function)<-[:CALLS*0..5]-(:Function)<-[:HANDLES]-(r:Route)
+RETURN r.path, q.sql, f.name,
+       EXISTS { (f)<-[:TESTS]-(:Test) } AS tested
 ```
 
-The caller tree is built by a Cypher query per node, with recursion in Python and a guard against cycles. Repeated nodes are marked `(see above)`.
+The shadow-run takes its affected queries from the baseline graph with this query, per column:
+
+```cypher
+MATCH (f:Function)-[:RUNS]->(q:Query)-[:READS]->(c:Column {key: $c})
+RETURN f.key AS fkey, q.key AS qkey, q.sql AS sql, q.file AS file, q.line AS line
+```
+
+Routes for each query come from `routes_of` in `blast_radius/query.py`, which uses `CALLS*0..5`.
 
 ## Limits
 
-- **Static, name-based call resolution.** A bare call resolves to a same-file or imported function, or to a unique top-level function in the repo. `self.m()` resolves to the same class. Other `x.m()` calls resolve only if exactly one method has that name. Ambiguous calls are skipped, not guessed. Dynamic dispatch (`getattr`, decorators, callbacks) is not followed.
-- **Test links are direct.** A test links to the functions it calls directly. A test that reaches a function through another function does not mark that function as tested.
-- **SQL is regex-parsed.** Supported: plain `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE` with identifiers. Dynamic SQL (f-strings, concatenation) is skipped and counted. Expressions in a `SELECT` list such as `COUNT(x)` are not attributed to a column. Unqualified columns in multi-table joins are not attributed to a column. Table-level edges are still recorded.
-- **Migrations:** only `RENAME COLUMN` and `DROP COLUMN`. Query parameters are bound to `1`; there is no probe data. `SELECT *` is not tracked as a column reader. "Rollback" means the SQL transaction rolls back, not a down-migration.
-- **Python only.** Other languages are not parsed.
+- **Static, name-based call resolution.** A bare call resolves to a same-file or imported function, or to a unique top-level function in the repo. `self.m()` resolves to the same class. Other `x.m()` calls resolve only if exactly one method has that name. Ambiguous calls are skipped. Dynamic dispatch (`getattr`, callbacks) is not followed.
+- **Routes are decorator-based.** Recognized: `@get/@post/@put/@delete/@patch('/x')` and `@app.route('/x', methods=[...])` (GET when `methods` is missing).
+- **Test links:** a test links to the functions it calls directly, and to route handlers it calls through a test client with a literal path (`client.get('/')`, method and path must match). Both pytest function tests and `class Test*` methods are read. Tests that only use other test helpers are not linked.
+- **Old names in tests:** a rename is also checked against string literals in test files. A test that still asserts the old name gives 🟡 Warning, even if no query fails. Only whole words are matched.
+- **SQL is regex-parsed.** Supported: plain `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `REPLACE` with identifiers. Dynamic SQL (non-literal, non-f-string) is skipped and counted. f-string holes are treated as `?` parameters, so a table name built from a variable is not analyzed.
+- **SQLAlchemy is read-only and simple.** Only `query(Model.col)` with `order_by(Model.col)` is recognized. The tool builds the SQL itself; it does not run SQLAlchemy.
+- **Shadow-run uses seeded data.** Seed rows are generated from the schema (20 per table) plus hand-written edge rows (NULL, ties, text-sorting totals). Query parameters are bound to `1`. A result difference only shows where the seed data exposes it.
+- **Migrations:** only rename, drop and type change. `SELECT *` is not tracked. "Rollback" means the SQL transaction rolls back, not a down-migration.
+- **Python only.** SQLite only.
 - **Index rebuilt each run.** Fine for small repos.
 
 ## Tools used
 
-- **Relate features:** embedded Python client (`relate-db` 1.5.0), on-disk store, Cypher with parameters, `CREATE`, `MATCH`, `CALLS`/`TESTS`/`RUNS`/`READS`/`WRITES` edges, `ORDER BY`.
-- **Third-party libraries:** `relate-db`; `pytest` for tests. Python standard library only otherwise: `ast`, `sqlite3`, `argparse`, `tempfile`, `shutil`, `re`.
-- **AI tools:** built with Claude (Anthropic) through Claude Code, including code, tests, and this README.
+- **Relate features:** embedded Python client (`relate-db` 1.5.0), on-disk store, Cypher with parameters, `CREATE`, `MATCH`, `ORDER BY`, variable-length `CALLS*0..5`, `EXISTS { }`, node properties, edges with `confidence` property.
+- **Third-party libraries:** `relate-db`, `sqlalchemy` (sample models and tests), `mcp` (MCP server, `mcp<2`), `pytest`. Otherwise Python standard library: `ast`, `sqlite3`, `argparse`, `tempfile`, `shutil`, `re`, `json`, `random`.
+- **AI tools:** built with Claude (Anthropic) through Claude Code. Code, tests and this README were drafted with AI help and checked by running them.
 
 ## Tests
 
-`python -m pytest -q` runs 20 tests in `tests/`:
-
-- indexer counts and edges on `sample_repo`, self-method resolution, cycles, ambiguous and missing targets, dynamic SQL, and the CLI end to end;
-- SQL parsing for each supported statement;
-- migration verdicts: rename blocked, unused rename passes, drop blocked, migration node recorded.
+- `python -m pytest -q` (46): indexer counts and edges on `sample_repo`, routes (including `methods=[...]`), class-based tests, test-client links, f-string and ORM queries, SQL parsing, caller trees, cycles, ambiguous and missing targets; migration verdicts (blocked, fixed-and-passed, type-change warning and revert, drop, unused column); baseline guard (no baseline refused, map keeps or resets the baseline); schema copy (edited schema does not change the seed, missing copy refused); old-name warning in test strings (whole words only); the Warning sort-order change; rollback on type change; seed rows; CLI JSON and exit codes; MCP `tools/call` over stdio (both tools, success and error).
+- `cd sample_repo && python -m pytest -q` (2): the sample app's own tests, including a real SQLAlchemy query.
 
 ## Sample repo
 
-`sample_repo/` is a small app: `billing.py`, `shop.py`, `api.py`, `orders.py`, two test files, `seed.sql`, and two migrations. It has tested and untested paths on purpose.
+`sample_repo/` is a small shop: `api.py` (routes `POST /checkout`, `GET /invoices`), `billing.py` (`charge_order`, an f-string query), `invoices.py` (`list_invoices`, a SQLAlchemy call), `orders.py` (plain SQL), `db.py` (model), `router.py` (route decorators), `schema.sql`, `seed_edges.sql`, migrations, and tests. `POST /checkout` has no tests on purpose.
 
 ## Not endorsed
 

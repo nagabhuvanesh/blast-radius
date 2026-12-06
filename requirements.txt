@@ -1,2 +1,4 @@
 relate-db==1.5.0
+sqlalchemy==2.1.10
+mcp>=1.30,<2
 pytest>=8

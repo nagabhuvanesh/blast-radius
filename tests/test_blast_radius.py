@@ -1,8 +1,9 @@
+import asyncio
 import subprocess
 import sys
 from pathlib import Path
 
-from blast_radius import cli, indexer, query, sql
+from blast_radius import api, cli, indexer, query, sql
 
 ROOT = Path(__file__).resolve().parent.parent
 SAMPLE = ROOT / "sample_repo"
@@ -35,12 +36,13 @@ def _copy_sample(dst):
 def test_sample_counts_and_edges(tmp_path):
     _copy_sample(tmp_path)
     counts = indexer.build(tmp_path)
-    assert counts["files"] == 6
-    assert counts["functions"] == 5
+    assert counts["files"] == 8
+    assert counts["functions"] == 9
     assert counts["tests"] == 2
-    assert counts["calls"] == 2
+    assert counts["routes"] == 2
+    assert counts["calls"] == 4
     assert counts["tests_edges"] == 2
-    assert counts["queries"] == 2
+    assert counts["queries"] == 4
     assert counts["tables"] == 1
     assert counts["columns"] == 2
     assert counts["sql_dynamic"] == 0
@@ -95,6 +97,45 @@ def test_dynamic_sql_counted(tmp_path):
     assert counts["queries"] == 0
 
 
+def test_fstring_sql_is_a_query(tmp_path):
+    _write(tmp_path, {"b.py": (
+        "def charge(conn, order_id):\n"
+        "    return conn.execute(f\"SELECT total FROM orders WHERE id = {order_id}\")\n"
+    )})
+    counts = indexer.build(tmp_path)
+    assert counts["queries"] == 1
+    conn = indexer.open_store(tmp_path)
+    try:
+        rows = list(conn.execute("MATCH (q:Query) RETURN q.key AS key, q.sql AS sql"))
+    finally:
+        conn.close()
+    assert rows == [{"key": "b.py::charge#1", "sql": "SELECT total FROM orders WHERE id = ?"}]
+
+
+def test_orm_call_becomes_query(tmp_path):
+    _copy_sample(tmp_path)
+    indexer.build(tmp_path)
+    conn = indexer.open_store(tmp_path)
+    try:
+        rows = list(conn.execute(
+            "MATCH (f:Function)-[:RUNS]->(q:Query) WHERE f.name = 'list_invoices' "
+            "RETURN q.sql AS sql"))
+    finally:
+        conn.close()
+    assert [r["sql"] for r in rows] == ["SELECT orders.total FROM orders ORDER BY orders.total"]
+
+
+def test_routes_are_handled_functions(tmp_path):
+    _copy_sample(tmp_path)
+    indexer.build(tmp_path)
+    conn = indexer.open_store(tmp_path)
+    try:
+        assert query.routes_of(conn, "billing.py::charge_order") == ["POST /checkout"]
+        assert query.routes_of(conn, "orders.py::order_total") == []
+    finally:
+        conn.close()
+
+
 def test_touches_for_update_function(tmp_path):
     _copy_sample(tmp_path)
     indexer.build(tmp_path)
@@ -111,15 +152,24 @@ def test_touches_for_update_function(tmp_path):
     }
 
 
+def test_map_saves_baseline_and_reports_routes(tmp_path):
+    _copy_sample(tmp_path)
+    res = api.map_target(tmp_path, "billing.py:charge_order")
+    assert res["error"] is None
+    assert res["routes"] == ["POST /checkout"]
+    assert res["touched"]["orders.total"] == ["READS"]
+    assert indexer.baseline_path(tmp_path).exists()
+    indexer.build(tmp_path)  # rebuilding the current graph must not remove the baseline
+    assert indexer.baseline_path(tmp_path).exists()
+
+
 def test_sample_caller_tree(tmp_path):
-    _write(tmp_path, {p.relative_to(SAMPLE).as_posix(): p.read_text(encoding="utf-8")
-                      for p in SAMPLE.rglob("*.py")})
-    lines, summary = _tree_lines(tmp_path, "billing.py:charge")
-    assert lines[0].startswith("charge  billing.py:1  [UNTESTED]")
-    assert "checkout  shop.py:4  [tested by test_checkout]" in lines[1]
-    assert "handle_request  api.py:4  [UNTESTED]" in lines[2]
+    _copy_sample(tmp_path)
+    lines, summary = _tree_lines(tmp_path, "billing.py:charge_order")
+    assert lines[0].startswith("charge_order  billing.py:1  [UNTESTED]")
+    assert "checkout  api.py:9  [UNTESTED]" in lines[1]
     assert summary == ("Target itself has no direct tests. "
-                       "Unverified: 1 of 2 dependents have no tests.")
+                       "Unverified: 1 of 1 dependents have no tests.")
 
 
 def test_self_method_calls_resolve(tmp_path):
@@ -173,10 +223,50 @@ def test_missing_target_exits_1(tmp_path, capsys):
     assert "no function matches" in capsys.readouterr().err
 
 
+def test_mcp_tools_registered():
+    from blast_radius import mcp_server
+    tools = asyncio.run(mcp_server.mcp.list_tools())
+    assert {"blast_radius", "verify_change"} <= {t.name for t in tools}
+
+
 def test_cli_end_to_end_subprocess():
     out = subprocess.run(
-        [sys.executable, "-m", "blast_radius", "billing.py:charge", "--root", str(SAMPLE)],
-        cwd=ROOT, capture_output=True, text=True, check=True,
+        [sys.executable, "-m", "blast_radius", "billing.py:charge_order", "--root", str(SAMPLE)],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True,
     )
-    assert "handle_request" in out.stdout
-    assert "Unverified: 1 of 2 dependents" in out.stdout
+    assert "checkout" in out.stdout
+    assert "Unverified: 1 of 1 dependents" in out.stdout
+    assert "Routes: POST /checkout" in out.stdout
+
+
+def test_flask_route_methods_and_client_tests(tmp_path):
+    """Flask-style @app.route(path, methods=[...]) and class-based pytest tests that call
+    the route through a test client are linked to the handler."""
+    _write(tmp_path, {
+        "app.py": (
+            "from flask import Flask\n"
+            "app = Flask(__name__)\n\n"
+            "@app.route('/items', methods=['GET', 'POST'])\n"
+            "def items():\n"
+            "    return []\n\n"
+            "@app.route('/')\n"
+            "def index():\n"
+            "    return 'hi'\n"
+        ),
+        "tests/test_app.py": (
+            "class TestApp:\n"
+            "    def test_index(self, client):\n"
+            "        assert client.get('/').status_code == 200\n\n"
+            "    def test_items_post(self, client):\n"
+            "        client.post('/items', data={})\n"
+        ),
+    })
+    counts = indexer.build(tmp_path)
+    assert counts["routes"] == 3  # GET /items, POST /items, GET /
+    conn = indexer.open_store(tmp_path)
+    try:
+        assert query.routes_of(conn, "app.py::items") == ["GET /items", "POST /items"]
+        assert query.tests_of(conn, "app.py::index") == ["TestApp.test_index"]
+        assert query.tests_of(conn, "app.py::items") == ["TestApp.test_items_post"]
+    finally:
+        conn.close()

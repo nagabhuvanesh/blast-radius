@@ -21,6 +21,14 @@ def node_info(conn, key):
     return rows[0] if rows else None
 
 
+def routes_of(conn, key):
+    """Route keys (e.g. 'POST /checkout') whose handler reaches the function key through CALLS."""
+    rows = conn.execute(
+        "MATCH (r:Route)-[:HANDLES]->(h:Function)-[:CALLS*0..5]->(f:Function {key: $k}) "
+        "RETURN r.key AS key", {"k": key})
+    return sorted({r["key"] for r in rows})
+
+
 def callers(conn, key):
     rows = conn.execute(
         "MATCH (c:Function)-[:CALLS]->(f:Function {key: $k}) RETURN c.key AS key ORDER BY key",

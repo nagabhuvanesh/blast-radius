@@ -31,11 +31,17 @@ def sql_call_kind(call):
         return None
     if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
         return "literal"
+    if call.args and isinstance(call.args[0], ast.JoinedStr):
+        return "literal"
     return "dynamic"
 
 
 def sql_literal(call):
-    return call.args[0].value
+    """SQL text of a literal or f-string first argument. Each f-string hole becomes '?'."""
+    arg = call.args[0]
+    if isinstance(arg, ast.Constant):
+        return arg.value
+    return "".join(p.value if isinstance(p, ast.Constant) else "?" for p in arg.values)
 
 
 def _from_tables(s, aliases):
