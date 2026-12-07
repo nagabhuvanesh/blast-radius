@@ -3,3 +3,8 @@
 __pycache__/
 .blast/
 .pytest_cache/
+
+# Committed Relate store for judges to inspect (see README "Where the data lives").
+!store/sample_repo.relate/
+!store/sample_repo.relate/.relate/
+store/**/.relate.writer

@@ -26,11 +26,12 @@ source .venv/bin/activate         # macOS / Linux
 pip install -r requirements.txt
 
 python demo.py                    # full loop on a scratch copy of sample_repo
+python inspect_store.py           # open the committed Relate store and run the key query
 python -m pytest -q               # project tests (46)
 cd sample_repo && python -m pytest -q    # sample app's own tests (2); run inside sample_repo
 ```
 
-`demo.py` runs: grep baseline, map, rename check (🔴 Blocked, exit 1), a scripted agent fix (🟢 Passed, exit 0), a type-change twist (🟡 Warning, exit 2), and a revert (🟢 Passed, exit 0). The agent's edits are scripted, so no AI client is needed. Expected exit codes are checked at the end.
+`demo.py` runs: grep baseline, map, rename check (🔴 Blocked, exit 1), a scripted agent fix (🟢 Passed, exit 0), a type-change twist (🟡 Warning, exit 2), and a revert (🟢 Passed, exit 0). The agent's edits are scripted, so no AI client is needed. Expected exit codes are checked at the end. No API key or paid service is needed for anything in this repo.
 
 Use it on your own repo:
 
@@ -89,6 +90,10 @@ SQLite cannot change a column type in place, so the table is rebuilt (create new
 
 ## How Relate is used
 
+- **Mode:** directory. Each graph is a Relate store directory opened with `relate.connect("<path>.relate")`.
+- **Why this mode:** the check spans separate processes. The map step runs before the agent edits code; the shadow-run runs later, after the edit, in a new CLI or MCP call. It compares the current graph with the pre-edit one, so that graph must outlive the process that built it. In memory, it would be gone. As a directory, the pre-edit baseline is a plain folder copy (`shutil.copytree`), and judges can open the store and query it.
+- **What the graph models:** the code's routes, functions, tests, SQL queries, tables and columns, and how they connect (calls, handles, tests, runs, reads, writes). The question it answers: "if this column or function changes, which user-facing routes break, and are they tested?"
+
 Everything the tool reports comes from Relate graphs. The Python client (`relate-db`) runs embedded, with no server. The current graph is rebuilt from source on each run. The baseline is a copy of the graph saved by the map step. Both are under `.blast/`.
 
 Graph model:
@@ -131,6 +136,22 @@ RETURN f.key AS fkey, q.key AS qkey, q.sql AS sql, q.file AS file, q.line AS lin
 
 Routes for each query come from `routes_of` in `blast_radius/query.py`, which uses `CALLS*0..5`.
 
+## Where the data lives
+
+- **`store/sample_repo.relate/`** (committed): the graph built from `sample_repo/` before any edit (28 nodes, 37 edges). Open it with `python inspect_store.py`. It prints node and edge counts by type, then runs the key query above:
+
+  ```
+  Routes that break if orders.total changes:
+    GET /invoices    list_invoices    [tested]  SELECT orders.total FROM orders ORDER BY orders.total
+    POST /checkout   charge_order     [UNTESTED]  SELECT total FROM orders WHERE id = ?
+  ```
+
+  The script only reads. Opening a store creates empty `.relate.writer` files, which git ignores.
+- **`<root>/.blast/graph.relate/`**: the current graph, rebuilt from source on every run.
+- **`<root>/.blast/baseline.relate/`**: the pre-edit copy saved by the map step, with `baseline_schema.sql` and `baseline_edges.sql`.
+
+`.blast/` is not committed, because every run rewrites it. To rebuild the committed store yourself: `python -m blast_radius billing.py:charge_order --root sample_repo`, then open `sample_repo/.blast/graph.relate` with `python inspect_store.py sample_repo/.blast/graph.relate`.
+
 ## Limits
 
 - **Static, name-based call resolution.** A bare call resolves to a same-file or imported function, or to a unique top-level function in the repo. `self.m()` resolves to the same class. Other `x.m()` calls resolve only if exactly one method has that name. Ambiguous calls are skipped. Dynamic dispatch (`getattr`, callbacks) is not followed.
@@ -146,7 +167,7 @@ Routes for each query come from `routes_of` in `blast_radius/query.py`, which us
 
 ## Tools used
 
-- **Relate features:** embedded Python client (`relate-db` 1.5.0), on-disk store, Cypher with parameters, `CREATE`, `MATCH`, `ORDER BY`, variable-length `CALLS*0..5`, `EXISTS { }`, node properties, edges with `confidence` property.
+- **Relate features:** embedded Python client (`relate-db` 1.5.0), on-disk store, Cypher with parameters, `CREATE`, `MATCH`, `ORDER BY`, variable-length `CALLS*0..5`, `EXISTS { }`, node properties, edges with `confidence` property, and in `inspect_store.py` `UNWIND`, `labels()`, `type()`, `count()`, `DISTINCT`.
 - **Third-party libraries:** `relate-db`, `sqlalchemy` (sample models and tests), `mcp` (MCP server, `mcp<2`), `pytest`. Otherwise Python standard library: `ast`, `sqlite3`, `argparse`, `tempfile`, `shutil`, `re`, `json`, `random`.
 - **AI tools:** built with Claude (Anthropic) through Claude Code. Code, tests and this README were drafted with AI help and checked by running them.
 
