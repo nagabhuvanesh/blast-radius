@@ -8,3 +8,9 @@ __pycache__/
 !store/sample_repo.relate/
 !store/sample_repo.relate/.relate/
 store/**/.relate.writer
+
+# Local planning notes and scratch files (not part of the project).
+Idea.txt
+PLAN.md
+hello_graph.py
+hackathon_guide.md
